@@ -898,6 +898,191 @@ where
     );
 }
 
+#[test]
+fn test_freeze_reward_inputs_are_inherited_and_fork_local() {
+    let (genesis_config, _) = create_genesis_config_no_tx_fee_no_rent(LAMPORTS_PER_SOL);
+    let bank = Bank::new_for_tests(&genesis_config);
+    let ((vote_id, vote_account), (stake_id, stake_account)) =
+        crate::stakes::tests::create_staked_node_accounts(10_000, &bank.rent_collector.rent);
+    bank.store_account_and_update_capitalization(&vote_id, &vote_account);
+    bank.store_account_and_update_capitalization(&stake_id, &stake_account);
+    let history = bank.stakes_cache.stakes().history().clone();
+    let rate_epoch = bank.new_warmup_cooldown_rate_epoch();
+    let cached = |bank: &Bank| {
+        bank.stakes_cache
+            .cached_reward_activations(bank.epoch(), &history, rate_epoch)
+    };
+    assert!(cached(&bank).is_empty());
+    bank.freeze();
+    let prepared = cached(&bank);
+    assert!(prepared.contains_key(&stake_id));
+    let (bank, _bank_forks) = bank.wrap_with_bank_forks_for_tests();
+    let child = Bank::new_from_parent(bank.clone(), SlotLeader::default(), bank.slot() + 1);
+    assert_eq!(cached(&child), prepared);
+
+    // A stake account rewrite invalidates only the child fork's entry, even
+    // when the delegation itself is unchanged (for example, credits observed).
+    let mut rewritten_stake = stake_account.clone();
+    rewritten_stake.set_lamports(rewritten_stake.lamports() + 1);
+    child.store_account_and_update_capitalization(&stake_id, &rewritten_stake);
+    assert!(!cached(&child).contains_key(&stake_id));
+    assert_eq!(cached(&bank), prepared);
+    child.freeze();
+    assert_eq!(cached(&child), prepared);
+    assert_eq!(cached(&bank), prepared);
+}
+
+#[test]
+fn test_alpenglow_epoch_rewards_warm_cache_matches_cold_bank() {
+    use crate::block_component_processor::vote_reward::epoch_inflation_account_state::EpochInflationAccountState;
+
+    const SLOTS_PER_EPOCH: u64 = 432_000;
+    let validators = vec![ValidatorVoteKeypairs::new_rand()];
+    let vote_id = validators[0].vote_keypair.pubkey();
+    let stake_id = validators[0].stake_keypair.pubkey();
+    let GenesisConfigInfo {
+        mut genesis_config, ..
+    } = create_genesis_config_with_vote_accounts(
+        1_000_000_000 * LAMPORTS_PER_SOL,
+        &validators,
+        vec![100 * LAMPORTS_PER_SOL],
+    );
+    genesis_config.epoch_schedule = EpochSchedule::custom(SLOTS_PER_EPOCH, SLOTS_PER_EPOCH, false);
+    genesis_utils::deactivate_features(&mut genesis_config, &slot_time_feature_ids().to_vec());
+    // Set commission before the epoch stake snapshot is made, not just on the
+    // live vote account used to supply credits at the end of the epoch.
+    let vote_account = genesis_config.accounts.get_mut(&vote_id).unwrap();
+    let mut vote_state = VoteStateV4::deserialize(&vote_account.data, &vote_id).unwrap();
+    vote_state.inflation_rewards_commission_bps = 2_500;
+    let mut vote_account_data = AccountSharedData::from(vote_account.clone());
+    vote_account_data
+        .set_state(&VoteStateVersions::V4(Box::new(vote_state)))
+        .unwrap();
+    *vote_account = Account::from(vote_account_data);
+
+    let setup_parent = || {
+        let (bank, bank_forks) =
+            Bank::new_for_tests(&genesis_config).wrap_with_bank_forks_for_tests();
+        let parent = Bank::new_from_parent_with_bank_forks(
+            bank_forks.as_ref(),
+            bank,
+            SlotLeader::default(),
+            SLOTS_PER_EPOCH,
+        );
+        assert!(parent.is_alpenglow());
+        assert_eq!(parent.epoch(), 1);
+        let budget = EpochInflationAccountState::new_from_bank(&parent)
+            .and_then(|state| state.inflation_rewards_for_epoch(parent.epoch()))
+            .expect("full Alpenglow epoch must have an inflation budget");
+        let payout = budget / SLOTS_PER_EPOCH * SLOTS_PER_EPOCH;
+        assert!(payout > 0);
+        let mut vote_account = parent.get_account(&vote_id).unwrap();
+        let mut vote_state = VoteStateV4::deserialize(vote_account.data(), &vote_id).unwrap();
+        let initial_credits = vote_state
+            .epoch_credits
+            .last()
+            .map(|(_, credits, _)| *credits)
+            .unwrap_or_default();
+        vote_state
+            .epoch_credits
+            .push((parent.epoch(), initial_credits + payout, initial_credits));
+        vote_account
+            .set_state(&VoteStateVersions::V4(Box::new(vote_state)))
+            .unwrap();
+        parent.store_account(&vote_id, &vote_account);
+        parent.freeze();
+        let history = parent.stakes_cache.stakes().history().clone();
+        assert!(
+            parent
+                .stakes_cache
+                .cached_reward_activations(
+                    parent.epoch(),
+                    &history,
+                    parent.new_warmup_cooldown_rate_epoch(),
+                )
+                .contains_key(&stake_id)
+        );
+        (parent, bank_forks)
+    };
+    // Independent account databases prevent either calculation's writes from
+    // affecting the other bank at the same slot.
+    let (parent, _warm_bank_forks) = setup_parent();
+    let (cold_parent, _cold_bank_forks) = setup_parent();
+    assert_eq!(parent.hash(), cold_parent.hash());
+
+    let warm = Arc::new(Bank::new_from_parent(
+        parent.clone(),
+        SlotLeader::default(),
+        SLOTS_PER_EPOCH * 2,
+    ));
+    // Also clear the shared rewards cache so the cold bank cannot reuse an
+    // earlier epoch calculation. Its frozen parent must remain unprepared.
+    cold_parent.stakes_cache.clear_reward_inputs();
+    cold_parent
+        .epoch_rewards_calculation_cache
+        .lock()
+        .unwrap()
+        .clear();
+    let cold = Arc::new(Bank::new_from_parent(
+        cold_parent,
+        SlotLeader::default(),
+        SLOTS_PER_EPOCH * 2,
+    ));
+    let pending_rewards = |bank: &Bank| {
+        let EpochRewardStatus::Active(EpochRewardPhase::Calculation(status)) =
+            &bank.epoch_reward_status
+        else {
+            panic!("expected partitioned reward calculation");
+        };
+        status
+            .all_stake_rewards
+            .enumerated_rewards_iter()
+            .map(|(_, reward)| reward.clone())
+            .collect::<Vec<_>>()
+    };
+    let expected_stake_rewards = pending_rewards(&warm);
+    assert!(
+        expected_stake_rewards
+            .iter()
+            .any(|reward| reward.inflation.stake_reward > 0)
+    );
+    assert_eq!(expected_stake_rewards, pending_rewards(&cold));
+    assert_eq!(*warm.rewards.read().unwrap(), *cold.rewards.read().unwrap());
+    assert!(
+        warm.rewards
+            .read()
+            .unwrap()
+            .iter()
+            .any(|(address, reward)| {
+                *address == vote_id
+                    && reward.reward_type == RewardType::Voting
+                    && reward.lamports > 0
+            })
+    );
+    warm.freeze();
+    cold.freeze();
+    assert_eq!(warm.hash(), cold.hash());
+    assert_eq!(warm.capitalization(), cold.capitalization());
+
+    // Exercise actual distribution, rather than only comparing the queued
+    // calculation. This fixture has a single stake reward partition.
+    let warm = Bank::new_from_parent(warm, SlotLeader::default(), SLOTS_PER_EPOCH * 2 + 1);
+    let cold = Bank::new_from_parent(cold, SlotLeader::default(), SLOTS_PER_EPOCH * 2 + 1);
+    assert!(warm.get_balance(&stake_id) > parent.get_balance(&stake_id));
+    for address in [stake_id, vote_id] {
+        assert_eq!(warm.get_account(&address), cold.get_account(&address));
+    }
+    assert_eq!(*warm.rewards.read().unwrap(), *cold.rewards.read().unwrap());
+    assert_eq!(
+        warm.get_epoch_rewards_sysvar(),
+        cold.get_epoch_rewards_sysvar()
+    );
+    warm.freeze();
+    cold.freeze();
+    assert_eq!(warm.hash(), cold.hash());
+    assert_eq!(warm.capitalization(), cold.capitalization());
+}
+
 fn do_test_bank_update_rewards_determinism() -> u64 {
     // create a bank that ticks really slowly...
     let (bank, _bank_forks) = Bank::new_for_tests(&GenesisConfig {

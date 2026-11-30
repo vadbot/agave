@@ -4,7 +4,8 @@ use qualifier_attr::qualifiers;
 use {
     self::points::{
         CalculatedStakePoints, CalculationEnvironment, DelegatedVoteState,
-        InflationPointCalculationEvent, SkippedReason, calculate_stake_points_and_credits,
+        InflationPointCalculationEvent, SkippedReason,
+        calculate_stake_points_and_credits_with_activation,
     },
     crate::alpenglow_epoch_type::AlpenglowEpochType,
     solana_instruction_error::InstructionError,
@@ -15,6 +16,9 @@ use {
 };
 
 pub mod points;
+
+#[cfg(test)]
+use self::points::calculate_stake_points_and_credits;
 
 /// Maximum commission, in basis points.
 pub(crate) const MAX_BPS: u16 = 10_000;
@@ -34,8 +38,9 @@ struct CalculatedStakeRewards {
 /// * Voters reward
 /// * Updated stake information
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn redeem_rewards<'a>(
-    mut stake: Stake,
+    stake: Stake,
     voter_commission_bps: u16,
     vote_state: DelegatedVoteState,
     calculation_environment: CalculationEnvironment<'a>,
@@ -44,6 +49,34 @@ pub(crate) fn redeem_rewards<'a>(
     current_lamports: u64,
     minimum_lamports: u64,
 ) -> Result<(u64, u64, Stake), InstructionError> {
+    redeem_rewards_with_activation(
+        stake,
+        voter_commission_bps,
+        vote_state,
+        calculation_environment,
+        inflation_point_calc_tracer,
+        ag_epoch_type,
+        current_lamports,
+        minimum_lamports,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn redeem_rewards_with_activation<'a>(
+    mut stake: Stake,
+    voter_commission_bps: u16,
+    vote_state: DelegatedVoteState,
+    calculation_environment: CalculationEnvironment<'a>,
+    inflation_point_calc_tracer: Option<impl Fn(&InflationPointCalculationEvent)>,
+    ag_epoch_type: &AlpenglowEpochType,
+    current_lamports: u64,
+    minimum_lamports: u64,
+    activation: Option<&StakeActivationStatus>,
+) -> Result<(u64, u64, Stake), InstructionError> {
+    // Prepared activations describe only the rewarded epoch, not historical Tower credits.
+    let activation =
+        activation.filter(|_| matches!(ag_epoch_type, AlpenglowEpochType::Alpenglow { .. }));
     if let Some(inflation_point_calc_tracer) = inflation_point_calc_tracer.as_ref() {
         let CalculationEnvironment {
             rewarded_epoch,
@@ -51,8 +84,10 @@ pub(crate) fn redeem_rewards<'a>(
             new_rate_activation_epoch,
             ..
         } = calculation_environment;
-        let effective_stake_at_rewarded_epoch =
-            stake.stake_v2(rewarded_epoch, stake_history, new_rate_activation_epoch);
+        let effective_stake_at_rewarded_epoch = activation.map_or_else(
+            || stake.stake_v2(rewarded_epoch, stake_history, new_rate_activation_epoch),
+            |status| status.effective,
+        );
         inflation_point_calc_tracer(
             &InflationPointCalculationEvent::EffectiveStakeAtRewardedEpoch(
                 effective_stake_at_rewarded_epoch,
@@ -66,7 +101,7 @@ pub(crate) fn redeem_rewards<'a>(
         ));
     }
 
-    if let Some((stakers_reward, voters_reward)) = redeem_stake_rewards(
+    if let Some((stakers_reward, voters_reward)) = redeem_stake_rewards_with_activation(
         &mut stake,
         voter_commission_bps,
         vote_state,
@@ -75,6 +110,7 @@ pub(crate) fn redeem_rewards<'a>(
         ag_epoch_type,
         current_lamports,
         minimum_lamports,
+        activation,
     ) {
         Ok((stakers_reward, voters_reward, stake))
     } else {
@@ -82,6 +118,7 @@ pub(crate) fn redeem_rewards<'a>(
     }
 }
 
+#[cfg(test)]
 fn redeem_stake_rewards<'a>(
     stake: &mut Stake,
     voter_commission_bps: u16,
@@ -92,6 +129,31 @@ fn redeem_stake_rewards<'a>(
     current_lamports: u64,
     minimum_lamports: u64,
 ) -> Option<(u64, u64)> {
+    redeem_stake_rewards_with_activation(
+        stake,
+        voter_commission_bps,
+        vote_state,
+        calculation_environment,
+        inflation_point_calc_tracer,
+        ag_epoch_type,
+        current_lamports,
+        minimum_lamports,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn redeem_stake_rewards_with_activation<'a>(
+    stake: &mut Stake,
+    voter_commission_bps: u16,
+    vote_state: DelegatedVoteState,
+    calculation_environment: CalculationEnvironment<'a>,
+    inflation_point_calc_tracer: Option<impl Fn(&InflationPointCalculationEvent)>,
+    ag_epoch_type: &AlpenglowEpochType,
+    current_lamports: u64,
+    minimum_lamports: u64,
+    activation: Option<&StakeActivationStatus>,
+) -> Option<(u64, u64)> {
     if let Some(inflation_point_calc_tracer) = inflation_point_calc_tracer.as_ref() {
         inflation_point_calc_tracer(&InflationPointCalculationEvent::CreditsObserved(
             stake.credits_observed,
@@ -99,13 +161,15 @@ fn redeem_stake_rewards<'a>(
         ));
     }
 
-    let status = stake.delegation.stake_activating_and_deactivating_v2(
-        calculation_environment.rewarded_epoch,
-        calculation_environment.stake_history,
-        calculation_environment.new_rate_activation_epoch,
-    );
+    let status = activation.cloned().unwrap_or_else(|| {
+        stake.delegation.stake_activating_and_deactivating_v2(
+            calculation_environment.rewarded_epoch,
+            calculation_environment.stake_history,
+            calculation_environment.new_rate_activation_epoch,
+        )
+    });
 
-    let maybe_rewards = calculate_stake_rewards(
+    let maybe_rewards = calculate_stake_rewards_with_activation(
         stake,
         voter_commission_bps,
         vote_state,
@@ -113,6 +177,7 @@ fn redeem_stake_rewards<'a>(
         inflation_point_calc_tracer.as_ref(),
         ag_epoch_type,
         status.clone(),
+        activation,
     )
     .map(|calculated_stake_rewards| {
         if let Some(inflation_point_calc_tracer) = inflation_point_calc_tracer {
@@ -180,6 +245,7 @@ pub(crate) fn delegation_may_need_adjustment(
 ///   * new value for credits_observed in the stake
 ///
 /// returns None if there's no payout or if any deserved payout is < 1 lamport
+#[cfg(test)]
 fn calculate_stake_rewards<'a>(
     stake: &Stake,
     voter_commission_bps: u16,
@@ -188,6 +254,29 @@ fn calculate_stake_rewards<'a>(
     inflation_point_calc_tracer: Option<impl Fn(&InflationPointCalculationEvent)>,
     ag_epoch_type: &AlpenglowEpochType,
     status: StakeActivationStatus,
+) -> Option<CalculatedStakeRewards> {
+    calculate_stake_rewards_with_activation(
+        stake,
+        voter_commission_bps,
+        vote_state,
+        calculation_environment,
+        inflation_point_calc_tracer,
+        ag_epoch_type,
+        status,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn calculate_stake_rewards_with_activation<'a>(
+    stake: &Stake,
+    voter_commission_bps: u16,
+    vote_state: DelegatedVoteState,
+    calculation_environment: CalculationEnvironment<'a>,
+    inflation_point_calc_tracer: Option<impl Fn(&InflationPointCalculationEvent)>,
+    ag_epoch_type: &AlpenglowEpochType,
+    status: StakeActivationStatus,
+    activation: Option<&StakeActivationStatus>,
 ) -> Option<CalculatedStakeRewards> {
     let CalculationEnvironment {
         stake_history,
@@ -203,13 +292,14 @@ fn calculate_stake_rewards<'a>(
         ag_points,
         new_credits_observed,
         mut force_credits_update_with_skipped_reward,
-    } = calculate_stake_points_and_credits(
+    } = calculate_stake_points_and_credits_with_activation(
         stake,
         vote_state,
         stake_history,
         inflation_point_calc_tracer.as_ref(),
         new_rate_activation_epoch,
         ag_epoch_type,
+        activation,
     );
 
     // Drive credits_observed forward unconditionally when rewards are disabled
@@ -1129,6 +1219,152 @@ mod tests {
                 StakeActivationStatus::default(),
             )
         );
+    }
+
+    #[test]
+    fn test_cached_activation_reward_equivalence() {
+        let rewarded_epoch = 4;
+        let mut stake_history = StakeHistory::default();
+        for epoch in 0..=rewarded_epoch {
+            stake_history.add(
+                epoch,
+                solana_stake_history::StakeHistoryEntry {
+                    effective: 10_000,
+                    activating: 10_000,
+                    deactivating: 10_000,
+                },
+            );
+        }
+        let delegated_stakes = RewardEpochDelegatedStakes {
+            epoch: rewarded_epoch,
+            delegated_stakes: [(Pubkey::default(), 10_000)].into_iter().collect(),
+        };
+        let ag_epoch_type = make_ag_epoch_type_for_test(&delegated_stakes);
+        let point_value = PointValue {
+            rewards: 1_000_000,
+            points: 1,
+        };
+        for new_rate_activation_epoch in [None, Some(2)] {
+            // Bootstrap, warmup, just activated, cooldown and fully inactive stakes.
+            for (activation_epoch, deactivation_epoch) in [
+                (u64::MAX, u64::MAX),
+                (0, u64::MAX),
+                (rewarded_epoch, u64::MAX),
+                (0, 2),
+                (0, 0),
+            ] {
+                // Full, partial, already observed, rewound and zero credits.
+                for (credits_observed, final_credits, initial_credits) in [
+                    (0, 20_003, 10_001),
+                    (15_001, 20_003, 10_001),
+                    (20_003, 20_003, 10_001),
+                    (20_004, 20_003, 10_001),
+                    (0, 0, 0),
+                ] {
+                    let stake = Stake {
+                        delegation: Delegation {
+                            voter_pubkey: Pubkey::default(),
+                            stake: 1_000,
+                            activation_epoch,
+                            deactivation_epoch,
+                            ..Delegation::default()
+                        },
+                        credits_observed,
+                    };
+                    let vote_state = VoteStateV4 {
+                        epoch_credits: vec![(rewarded_epoch, final_credits, initial_credits)],
+                        ..VoteStateV4::default()
+                    };
+                    let status = stake.delegation.stake_activating_and_deactivating_v2(
+                        rewarded_epoch,
+                        &stake_history,
+                        new_rate_activation_epoch,
+                    );
+                    for commission_bps in [0, 1, 3_333, MAX_BPS] {
+                        let redeem = |activation: Option<&StakeActivationStatus>,
+                                      history: &StakeHistory| {
+                            let events = std::cell::RefCell::new(Vec::new());
+                            let result = redeem_rewards_with_activation(
+                                stake,
+                                commission_bps,
+                                DelegatedVoteState::from(&vote_state),
+                                CalculationEnvironment {
+                                    rewarded_epoch,
+                                    point_value: &point_value,
+                                    stake_history: history,
+                                    new_rate_activation_epoch,
+                                },
+                                Some(|event: &InflationPointCalculationEvent| {
+                                    events.borrow_mut().push(format!("{event:?}"));
+                                }),
+                                &ag_epoch_type,
+                                1_200,
+                                100,
+                                activation,
+                            );
+                            (result, events.into_inner())
+                        };
+                        let uncached = redeem(None, &stake_history);
+                        assert_eq!(uncached, redeem(Some(&status), &stake_history));
+                        // Once activation is prepared, neither reward calculation nor
+                        // its tracer may walk history again. An empty fallback history
+                        // would produce different warmup/cooldown amounts if consulted.
+                        assert_eq!(uncached, redeem(Some(&status), &StakeHistory::default()));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_prepared_activation_ignored_for_tower_and_migration() {
+        let delegated_stakes = get_reward_epoch_delegated_stakes();
+        let stake = Stake {
+            delegation: Delegation::new(&Pubkey::default(), 1_000, u64::MAX),
+            credits_observed: 0,
+        };
+        let vote_state = VoteStateV4 {
+            epoch_credits: vec![(1, 20, 0)],
+            ..VoteStateV4::default()
+        };
+        let point_value = PointValue {
+            rewards: 1_000_000,
+            points: 20_000,
+        };
+        for epoch_type in [
+            AlpenglowEpochType::Tower,
+            AlpenglowEpochType::MigrationEpoch {
+                num_tower_slots: 10,
+                num_ag_slots: 10,
+                migration_epoch: 1,
+                reward_epoch_delegated_stakes: &delegated_stakes,
+            },
+        ] {
+            let history = StakeHistory::default();
+            let redeem = |activation: Option<&StakeActivationStatus>| {
+                redeem_rewards_with_activation(
+                    stake,
+                    3_333,
+                    DelegatedVoteState::from(&vote_state),
+                    CalculationEnvironment {
+                        rewarded_epoch: 1,
+                        point_value: &point_value,
+                        stake_history: &history,
+                        new_rate_activation_epoch: None,
+                    },
+                    null_tracer(),
+                    &epoch_type,
+                    1_200,
+                    100,
+                    activation,
+                )
+            };
+            // Deliberately incorrect activation cannot affect historical rewards.
+            assert_eq!(
+                redeem(None),
+                redeem(Some(&StakeActivationStatus::default()))
+            );
+        }
     }
 
     #[test]

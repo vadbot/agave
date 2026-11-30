@@ -264,6 +264,10 @@ const TERMINAL_RATE: u64 = 15_000_000_000_000;
 
 pub const MAX_LEADER_SCHEDULE_STAKES: Epoch = 5;
 
+/// Bound non-consensus reward preparation work added to each Alpenglow block.
+/// Unprepared accounts use the normal synchronous epoch-boundary calculation.
+const REWARD_INPUT_PREPARATION_PER_BLOCK: usize = 256;
+
 /// This will be guaranteed through the VAT rules,
 /// only the top 2000 validators by stake will be present in vote account structures.
 // This const is mirrored in agave-votor-transport crate, so if it is ever changed here
@@ -1420,8 +1424,7 @@ impl Bank {
         let (blockhash_queue, blockhash_queue_time_us) =
             measure_us!(RwLock::new(parent.blockhash_queue.read().unwrap().clone()));
 
-        let (stakes_cache, stakes_cache_time_us) =
-            measure_us!(StakesCache::new(parent.stakes_cache.stakes().clone()));
+        let (stakes_cache, stakes_cache_time_us) = measure_us!(parent.stakes_cache.clone());
 
         let (epoch_stakes, epoch_stakes_time_us) = measure_us!(parent.epoch_stakes.clone());
 
@@ -3275,6 +3278,13 @@ impl Bank {
             self.distribute_transaction_fee_details();
             self.update_slot_history();
             self.run_incinerator();
+
+            if self.feature_set.snapshot().alpenglow {
+                self.stakes_cache.prepare_reward_inputs(
+                    self.new_warmup_cooldown_rate_epoch(),
+                    REWARD_INPUT_PREPARATION_PER_BLOCK,
+                );
+            }
 
             // freeze is a one-way trip, idempotent
             self.freeze_started.store(true, Relaxed);

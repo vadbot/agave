@@ -2,8 +2,11 @@
 //! node stakes
 use {
     crate::{
-        alpenglow_epoch_type::RewardEpochDelegatedStakes, bank::rewards_calculation_thread_pool,
-        stake_account, stake_history::StakeHistory,
+        alpenglow_epoch_type::RewardEpochDelegatedStakes,
+        bank::rewards_calculation_thread_pool,
+        stake_account,
+        stake_history::StakeHistory,
+        stake_reward_cache::{CachedStakeActivations, StakeRewardCache},
     },
     imbl::HashMap as ImblHashMap,
     num_derive::ToPrimitive,
@@ -69,16 +72,71 @@ pub(crate) struct EpochBoundaryStakes {
 }
 
 #[derive(Default, Debug)]
-pub(crate) struct StakesCache(RwLock<Stakes<StakeAccount>>);
+pub(crate) struct StakesCache(RwLock<Stakes<StakeAccount>>, RwLock<StakeRewardCache>);
+
+impl Clone for StakesCache {
+    fn clone(&self) -> Self {
+        // Match the lock order used for account updates so the two caches represent
+        // the same fork and account versions when a child bank is created.
+        let stakes = self.0.read().unwrap();
+        let reward_cache = self.1.read().unwrap();
+        Self(
+            RwLock::new(stakes.clone()),
+            RwLock::new(reward_cache.clone()),
+        )
+    }
+}
 
 impl StakesCache {
     pub(crate) fn new(stakes: Stakes<StakeAccount>) -> Self {
-        Self(RwLock::new(stakes))
+        Self(RwLock::new(stakes), RwLock::default())
     }
 
     #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn stakes(&self) -> RwLockReadGuard<'_, Stakes<StakeAccount>> {
         self.0.read().unwrap()
+    }
+
+    /// Prepare a bounded number of stake reward inputs on this fork. These are
+    /// optimization-only data and are rebuilt lazily after snapshot restore.
+    pub(crate) fn prepare_reward_inputs(
+        &self,
+        new_rate_activation_epoch: Option<Epoch>,
+        limit: usize,
+    ) -> usize {
+        let stakes = self.0.read().unwrap();
+        self.1.write().unwrap().prepare(
+            stakes.epoch,
+            &stakes.stake_history,
+            new_rate_activation_epoch,
+            &stakes.stake_delegations,
+            limit,
+        )
+    }
+
+    pub(crate) fn cached_reward_activations(
+        &self,
+        epoch: Epoch,
+        stake_history: &solana_stake_history::StakeHistory,
+        new_rate_activation_epoch: Option<Epoch>,
+    ) -> CachedStakeActivations {
+        self.1
+            .read()
+            .unwrap()
+            .snapshot(epoch, stake_history, new_rate_activation_epoch)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_reward_inputs(&self) {
+        *self.1.write().unwrap() = StakeRewardCache::default();
+    }
+
+    // The stakes write lock must remain held until invalidation is complete.
+    fn invalidate_reward_input(&self, stakes: &Stakes<StakeAccount>, pubkey: &Pubkey) {
+        self.1
+            .write()
+            .unwrap()
+            .invalidate(pubkey, stakes.stake_delegations.get(pubkey));
     }
 
     pub(crate) fn check_and_store(
@@ -105,6 +163,7 @@ impl StakesCache {
             } else if stake_program::check_id(owner) {
                 let mut stakes = self.0.write().unwrap();
                 stakes.remove_stake_delegation(pubkey, new_rate_activation_epoch);
+                self.invalidate_reward_input(&stakes, pubkey);
             }
             return;
         }
@@ -147,9 +206,11 @@ impl StakesCache {
                     in_epoch_rewards_period,
                     remove_inactive_stakes,
                 );
+                self.invalidate_reward_input(&stakes, pubkey);
             } else {
                 let mut stakes = self.0.write().unwrap();
                 stakes.remove_stake_delegation(pubkey, new_rate_activation_epoch);
+                self.invalidate_reward_input(&stakes, pubkey);
             }
         }
     }
@@ -179,6 +240,9 @@ impl StakesCache {
     ) {
         let mut stakes = self.0.write().unwrap();
         stakes.remove_inert_stake_delegations(new_rate_activation_epoch, in_epoch_rewards_period);
+        // This bulk cleanup is used on feature activation and snapshot restore.
+        // A cold preparation cache is safe and avoids retaining removed accounts.
+        *self.1.write().unwrap() = StakeRewardCache::default();
     }
 }
 
@@ -883,6 +947,56 @@ pub(crate) mod tests {
         solana_vote_program::vote_state,
         test_case::test_matrix,
     };
+
+    #[test]
+    fn test_reward_preparation_tracks_stake_writes_and_forks() {
+        let cache = StakesCache::default();
+        let ((vote_pubkey, vote_account), (stake_pubkey, mut stake_account)) =
+            create_staked_node_accounts(100, &Rent::default());
+        cache.check_and_store(&vote_pubkey, &vote_account, None, false, false);
+        cache.check_and_store(&stake_pubkey, &stake_account, None, false, false);
+        assert_eq!(cache.prepare_reward_inputs(None, 1), 1);
+        let history = cache.stakes().stake_history.clone();
+        let ready = cache.cached_reward_activations(0, &history, None);
+        assert_eq!(ready[&stake_pubkey].effective, 100);
+
+        let fork = cache.clone();
+        let StakeStateV2::Stake(meta, mut stake, flags) = stake_account.state().unwrap() else {
+            panic!("expected delegated stake");
+        };
+        stake.delegation.stake = 200;
+        stake_account
+            .set_state(&StakeStateV2::Stake(meta, stake, flags))
+            .unwrap();
+        fork.check_and_store(&stake_pubkey, &stake_account, None, false, false);
+        assert!(fork.cached_reward_activations(0, &history, None).is_empty());
+        assert_eq!(cache.cached_reward_activations(0, &history, None), ready);
+        assert_eq!(fork.prepare_reward_inputs(None, 1), 1);
+        assert_eq!(
+            fork.cached_reward_activations(0, &history, None)[&stake_pubkey].effective,
+            200
+        );
+
+        // Restoring the consensus stakes starts cold without changing stake data.
+        let restored = StakesCache::new(fork.stakes().clone());
+        assert!(
+            restored
+                .cached_reward_activations(0, &history, None)
+                .is_empty()
+        );
+        assert_eq!(*restored.stakes(), *fork.stakes());
+        assert_eq!(restored.prepare_reward_inputs(None, 1), 1);
+        assert_eq!(
+            restored.cached_reward_activations(0, &history, None),
+            fork.cached_reward_activations(0, &history, None)
+        );
+
+        stake_account.set_lamports(0);
+        fork.check_and_store(&stake_pubkey, &stake_account, None, false, false);
+        assert!(fork.cached_reward_activations(0, &history, None).is_empty());
+        assert_eq!(fork.prepare_reward_inputs(None, 1), 0);
+        assert_eq!(cache.cached_reward_activations(0, &history, None), ready);
+    }
 
     //  set up some dummies for a staked node
     pub(crate) fn create_staked_node_accounts_with_activation_and_deactivation_epochs(

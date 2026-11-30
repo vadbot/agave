@@ -19,7 +19,7 @@ use {
             points::{
                 CalculationEnvironment, DelegatedVoteState, PointValue, calculate_points_for_tower,
             },
-            redeem_rewards,
+            redeem_rewards_with_activation,
         },
         reward_info::RewardInfo,
         stake_account::StakeAccount,
@@ -36,7 +36,7 @@ use {
     solana_pubkey::Pubkey,
     solana_reward_info::RewardType,
     solana_stake_history::StakeHistory,
-    solana_stake_interface::state::Delegation,
+    solana_stake_interface::state::{Delegation, StakeActivationStatus},
     solana_sysvar::epoch_rewards::EpochRewards,
     solana_vote::{vote_account::VoteAccounts, vote_state_view_mut::VoteStateViewMut},
     std::sync::{
@@ -170,6 +170,7 @@ impl RewardsAccumulator {
 }
 
 /// Calculates block reward for a stake account based on SIMD-0123
+#[cfg(test)]
 fn calculate_block_reward(
     rewarded_epoch: Epoch,
     delegation: &Delegation,
@@ -178,6 +179,29 @@ fn calculate_block_reward(
     ag_epoch_type: &AlpenglowEpochType,
     new_warmup_cooldown_rate_epoch: Option<Epoch>,
 ) -> u64 {
+    calculate_block_reward_with_activation(
+        rewarded_epoch,
+        delegation,
+        stake_history,
+        distribution_epoch_vote_accounts,
+        ag_epoch_type,
+        new_warmup_cooldown_rate_epoch,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn calculate_block_reward_with_activation(
+    rewarded_epoch: Epoch,
+    delegation: &Delegation,
+    stake_history: &StakeHistory,
+    distribution_epoch_vote_accounts: &VoteAccounts,
+    ag_epoch_type: &AlpenglowEpochType,
+    new_warmup_cooldown_rate_epoch: Option<Epoch>,
+    activation: Option<&StakeActivationStatus>,
+) -> u64 {
+    let activation =
+        activation.filter(|_| matches!(ag_epoch_type, AlpenglowEpochType::Alpenglow { .. }));
     let vote_pubkey = delegation.voter_pubkey;
     let Some(vote_account) = distribution_epoch_vote_accounts.get(&vote_pubkey) else {
         debug!("could not find vote account {vote_pubkey} in cache");
@@ -209,10 +233,15 @@ fn calculate_block_reward(
     if total_active_stake == 0 {
         0
     } else {
-        let stake = delegation.stake_v2(
-            rewarded_epoch,
-            stake_history,
-            new_warmup_cooldown_rate_epoch,
+        let stake = activation.map_or_else(
+            || {
+                delegation.stake_v2(
+                    rewarded_epoch,
+                    stake_history,
+                    new_warmup_cooldown_rate_epoch,
+                )
+            },
+            |status| status.effective,
         );
         // During recalculation, if stake account has already received rewards,
         // it's possible to have `stake > total_active_stake`. If
@@ -649,6 +678,7 @@ impl Bank {
     }
 
     #[expect(clippy::too_many_arguments)]
+    #[cfg(test)]
     fn redeem_delegation_rewards(
         &self,
         rewarded_epoch: Epoch,
@@ -661,6 +691,36 @@ impl Bank {
         new_rate_activation_epoch: Option<Epoch>,
         ag_epoch_type: &AlpenglowEpochType,
     ) -> Option<InflationRewardWithCommission> {
+        self.redeem_delegation_rewards_with_activation(
+            rewarded_epoch,
+            stake_pubkey,
+            stake_account,
+            point_value,
+            stake_history,
+            cached_vote_accounts,
+            reward_calc_tracer,
+            new_rate_activation_epoch,
+            ag_epoch_type,
+            None,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn redeem_delegation_rewards_with_activation(
+        &self,
+        rewarded_epoch: Epoch,
+        stake_pubkey: &Pubkey,
+        stake_account: &StakeAccount<Delegation>,
+        point_value: &PointValue,
+        stake_history: &StakeHistory,
+        cached_vote_accounts: &CachedVoteAccounts<'_>,
+        reward_calc_tracer: Option<impl RewardCalcTracer>,
+        new_rate_activation_epoch: Option<Epoch>,
+        ag_epoch_type: &AlpenglowEpochType,
+        activation: Option<&StakeActivationStatus>,
+    ) -> Option<InflationRewardWithCommission> {
+        let activation =
+            activation.filter(|_| matches!(ag_epoch_type, AlpenglowEpochType::Alpenglow { .. }));
         // curry closure to add the contextual stake_pubkey
         let reward_calc_tracer = reward_calc_tracer.as_ref().map(|outer| {
             // inner
@@ -688,11 +748,13 @@ impl Bank {
             debug!("could not find vote account {vote_pubkey} in cache");
             // Even if the vote account doesn't exist, there might still be a
             // need to adjust the stake delegation
-            let status = stake.delegation.stake_activating_and_deactivating_v2(
-                rewarded_epoch,
-                stake_history,
-                new_rate_activation_epoch,
-            );
+            let status = activation.cloned().unwrap_or_else(|| {
+                stake.delegation.stake_activating_and_deactivating_v2(
+                    rewarded_epoch,
+                    stake_history,
+                    new_rate_activation_epoch,
+                )
+            });
             if delegation_may_need_adjustment(
                 stake.delegation.stake,
                 stake.delegation.stake,
@@ -740,7 +802,7 @@ impl Bank {
             .unwrap_or(vote_state)
             .inflation_rewards_commission();
 
-        match redeem_rewards(
+        match redeem_rewards_with_activation(
             stake,
             commission_bps,
             DelegatedVoteState::from(vote_state),
@@ -754,6 +816,7 @@ impl Bank {
             ag_epoch_type,
             current_lamports,
             minimum_lamports,
+            activation,
         ) {
             Ok((stake_reward, commission_lamports, stake)) => {
                 let inflation = InflationReward {
@@ -802,6 +865,18 @@ impl Bank {
         let feature_snapshot = self.feature_set.snapshot();
         let block_revenue_sharing = feature_snapshot.block_revenue_sharing;
         let remove_inactive_stakes = feature_snapshot.remove_inactive_stakes;
+        // Only a full AG epoch has one activation epoch for all reward points.
+        // A cold, stale or partial cache falls back per delegation to the exact history path.
+        let full_alpenglow = matches!(ag_epoch_type, AlpenglowEpochType::Alpenglow { .. });
+        let cached_activations = if full_alpenglow {
+            self.stakes_cache.cached_reward_activations(
+                rewarded_epoch,
+                stake_history,
+                new_warmup_cooldown_rate_epoch,
+            )
+        } else {
+            Default::default()
+        };
 
         let mut measure_redeem_rewards = Measure::start("redeem-rewards");
         // For N stake delegations, where N is >1,000,000, we produce:
@@ -821,30 +896,53 @@ impl Bank {
                 .zip(&mut stake_rewards.spare_capacity_mut()[..stake_delegations_len])
                 .with_min_len(500)
                 .filter_map(|((stake_pubkey, stake_account), reward_ref)| {
+                    // A missed preparation budget or a cold snapshot should
+                    // still walk history only once for this delegation.
+                    let activation = full_alpenglow.then(|| {
+                        cached_activations
+                            .get(*stake_pubkey)
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                stake_account
+                                    .delegation()
+                                    .stake_activating_and_deactivating_v2(
+                                        rewarded_epoch,
+                                        stake_history,
+                                        new_warmup_cooldown_rate_epoch,
+                                    )
+                            })
+                    });
+                    let activation = activation.as_ref();
                     if remove_inactive_stakes
-                        && is_delegation_inert(
-                            stake_account.delegation(),
-                            rewarded_epoch,
-                            stake_history,
-                            new_warmup_cooldown_rate_epoch,
+                        && activation.map_or_else(
+                            || {
+                                is_delegation_inert(
+                                    stake_account.delegation(),
+                                    rewarded_epoch,
+                                    stake_history,
+                                    new_warmup_cooldown_rate_epoch,
+                                )
+                            },
+                            |status| status.effective == 0 && status.activating == 0,
                         )
                     {
                         reward_ref.write(None);
                         return None;
                     }
                     let block_reward = if block_revenue_sharing {
-                        calculate_block_reward(
+                        calculate_block_reward_with_activation(
                             rewarded_epoch,
                             stake_account.delegation(),
                             stake_history,
                             cached_vote_accounts.distribution_epoch_vote_accounts,
                             ag_epoch_type,
                             new_warmup_cooldown_rate_epoch,
+                            activation,
                         )
                     } else {
                         0
                     };
-                    let maybe_reward_record = self.redeem_delegation_rewards(
+                    let maybe_reward_record = self.redeem_delegation_rewards_with_activation(
                         rewarded_epoch,
                         stake_pubkey,
                         stake_account,
@@ -854,6 +952,7 @@ impl Bank {
                         reward_calc_tracer.as_ref(),
                         new_warmup_cooldown_rate_epoch,
                         ag_epoch_type,
+                        activation,
                     );
 
                     let (reward, maybe_reward_record) = match (block_reward, maybe_reward_record) {
@@ -4056,14 +4155,30 @@ mod tests {
 
         let new_warmup_cooldown_rate_epoch = Some(0);
 
-        calculate_block_reward(
+        let uncached_reward = calculate_block_reward(
             rewarded_epoch,
             &delegation,
             &stake_history,
             &vote_accounts,
             &ag_epoch_type,
             new_warmup_cooldown_rate_epoch,
-        )
+        );
+        let activation = delegation.stake_activating_and_deactivating_v2(
+            rewarded_epoch,
+            &stake_history,
+            new_warmup_cooldown_rate_epoch,
+        );
+        let cached_reward = calculate_block_reward_with_activation(
+            rewarded_epoch,
+            &delegation,
+            &stake_history,
+            &vote_accounts,
+            &ag_epoch_type,
+            new_warmup_cooldown_rate_epoch,
+            Some(&activation),
+        );
+        assert_eq!(uncached_reward, cached_reward);
+        uncached_reward
     }
 
     #[test]

@@ -43,6 +43,7 @@ mod stake_account;
 #[cfg(feature = "dev-context-only-utils")]
 pub mod stake_account;
 pub mod stake_history;
+mod stake_reward_cache;
 pub mod stake_utils;
 pub mod stake_weighted_timestamp;
 pub mod stakes;

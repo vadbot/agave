@@ -8,7 +8,7 @@ use {
     solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
     solana_stake_history::StakeHistory,
-    solana_stake_interface::state::{Delegation, Stake, StakeStateV2},
+    solana_stake_interface::state::{Delegation, Stake, StakeActivationStatus, StakeStateV2},
     solana_vote::vote_state_view::VoteStateView,
     std::cmp::Ordering,
 };
@@ -232,6 +232,27 @@ fn calculate_alpenglow_points(
     new_rate_activation_epoch: Option<Epoch>,
     reward_epoch_delegated_stakes: &RewardEpochDelegatedStakes,
 ) -> Result<(u128, u64), CalculatedStakePoints> {
+    calculate_alpenglow_points_with_activation(
+        stake,
+        reward_epoch_credits,
+        stake_history,
+        inflation_point_calc_tracer,
+        new_rate_activation_epoch,
+        reward_epoch_delegated_stakes,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn calculate_alpenglow_points_with_activation(
+    stake: &Stake,
+    reward_epoch_credits: Option<(Epoch, u64, u64)>,
+    stake_history: &StakeHistory,
+    inflation_point_calc_tracer: Option<impl Fn(&InflationPointCalculationEvent)>,
+    new_rate_activation_epoch: Option<Epoch>,
+    reward_epoch_delegated_stakes: &RewardEpochDelegatedStakes,
+    activation: Option<&StakeActivationStatus>,
+) -> Result<(u128, u64), CalculatedStakePoints> {
     let Some((epoch, final_epoch_credits, initial_epoch_credits)) = reward_epoch_credits else {
         return Ok((0, stake.credits_observed));
     };
@@ -252,10 +273,13 @@ fn calculate_alpenglow_points(
         (earned_credits, new_credits_observed)
     };
 
-    let stake_amount = u128::from(stake.delegation.stake_v2(
-        epoch,
-        stake_history,
-        new_rate_activation_epoch,
+    let stake_amount = u128::from(activation.map_or_else(
+        || {
+            stake
+                .delegation
+                .stake_v2(epoch, stake_history, new_rate_activation_epoch)
+        },
+        |status| status.effective,
     ));
 
     let earned_points = if earned_credits == 0 || stake_amount == 0 {
@@ -340,6 +364,27 @@ pub(crate) fn calculate_stake_points_and_credits(
     new_rate_activation_epoch: Option<Epoch>,
     ag_epoch_type: &AlpenglowEpochType,
 ) -> CalculatedStakePoints {
+    calculate_stake_points_and_credits_with_activation(
+        stake,
+        vote_state,
+        stake_history,
+        inflation_point_calc_tracer,
+        new_rate_activation_epoch,
+        ag_epoch_type,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn calculate_stake_points_and_credits_with_activation(
+    stake: &Stake,
+    vote_state: DelegatedVoteState,
+    stake_history: &StakeHistory,
+    inflation_point_calc_tracer: Option<impl Fn(&InflationPointCalculationEvent)>,
+    new_rate_activation_epoch: Option<Epoch>,
+    ag_epoch_type: &AlpenglowEpochType,
+    activation: Option<&StakeActivationStatus>,
+) -> CalculatedStakePoints {
     let credits_in_stake = stake.credits_observed;
     let credits_in_vote = vote_state.credits;
     // if there is no newer credits since observed, return no point
@@ -422,13 +467,14 @@ pub(crate) fn calculate_stake_points_and_credits(
             reward_epoch_delegated_stakes,
         } => {
             debug_assert!(reward_epoch_delegated_stakes.epoch > *migration_epoch);
-            let (ag_points, credits) = match calculate_alpenglow_points(
+            let (ag_points, credits) = match calculate_alpenglow_points_with_activation(
                 stake,
                 vote_state.epoch_credits_iter.last(),
                 stake_history,
                 inflation_point_calc_tracer,
                 new_rate_activation_epoch,
                 reward_epoch_delegated_stakes,
+                activation,
             ) {
                 Ok(result) => result,
                 Err(e) => return e,
