@@ -47,6 +47,7 @@ use {
     solana_hash::Hash,
     solana_keypair::Keypair,
     solana_measure::measure::Measure,
+    solana_program_runtime::program_cache::MAX_LOADED_ENTRY_COUNT,
     solana_pubkey::Pubkey,
     solana_runtime::{
         bank::{Bank, BankId},
@@ -207,14 +208,31 @@ impl SpeculativeJitJob {
 /// genuine writable/signer accounts and leaving headroom to revisit the value.
 const MAX_SPECULATIVE_JIT_GUESS_CANDIDATES_PER_TX: usize = DEFAULT_TX_ACCOUNT_LOCKS / 4;
 
+/// Upper bound on how many distinct speculative candidate programs a single
+/// batch (one `confirm_slot_entries()` call, one `SpeculativeJitJob`) may carry
+/// in total, across both the critical top-level set and the best-effort guess
+/// set. Without this, a leader packing a batch with one distinct program per
+/// transaction could force a single job to load hundreds of programs and churn
+/// the whole global cache (E1). `64` = `MAX_LOADED_ENTRY_COUNT / 16`, i.e. a
+/// single batch can evict at most ~1/16 of the cache, leaving headroom to
+/// revisit the value.
+const MAX_SPECULATIVE_JIT_CANDIDATES_PER_BATCH: usize = MAX_LOADED_ENTRY_COUNT / 16;
+
 /// Collects the exact top-level program ids and the over-approximated
 /// CPI-guess candidates for a batch of entries.
 ///
 /// The guess set is capped at [`MAX_SPECULATIVE_JIT_GUESS_CANDIDATES_PER_TX`]
-/// distinct keys per transaction. Top-level program ids are never capped:
-/// they are the programs the transaction will actually invoke, and skipping
-/// them would break the invariant that speculative precompilation never causes
-/// a required program to be missed.
+/// distinct keys per transaction, and the total number of distinct candidates
+/// the batch carries is capped at [`MAX_SPECULATIVE_JIT_CANDIDATES_PER_BATCH`].
+///
+/// Top-level program ids are prioritized: the batch's total cap is filled with
+/// top-level programs first, then with best-effort guesses. If a single batch
+/// lists more than the cap in top-level programs alone, the top-level set is
+/// truncated. That is safe: speculative precompilation is best-effort, and any
+/// program that is not precompiled here is simply compiled on demand during
+/// normal execution. (This is strictly better than the existing
+/// job-drop-on-full-queue path, which gives up the whole batch's
+/// precompilation.)
 fn collect_speculative_jit_candidates(
     entries: &[EntryType<ReplayTransaction>],
     is_builtin: impl Fn(&Pubkey) -> bool,
@@ -265,6 +283,20 @@ fn collect_speculative_jit_candidates(
     // The job compiles the top-level programs first, so drop them from the
     // guess set to avoid redundant account loads in the best-effort pass.
     guess_program_candidates.retain(|key| !top_level_programs.contains(key));
+    // Cap the total distinct candidates a single batch (one job) may carry.
+    // Top-level programs are prioritized: fill with them first, then with
+    // best-effort guesses. `IndexSet::truncate` removes the most-recently
+    // inserted (lowest-priority) elements, so the earliest-seen top-level
+    // programs are kept. A program dropped here is not missed: it is compiled
+    // on demand during normal execution.
+    let limit = MAX_SPECULATIVE_JIT_CANDIDATES_PER_BATCH;
+    if top_level_programs.len() > limit {
+        top_level_programs.truncate(limit);
+        guess_program_candidates.clear();
+    } else {
+        let guess_budget = limit.saturating_sub(top_level_programs.len());
+        guess_program_candidates.truncate(guess_budget);
+    }
     (top_level_programs, guess_program_candidates)
 }
 
@@ -5108,10 +5140,11 @@ pub mod tests {
             assert!(stuffed_program_ids.contains(key));
         }
 
-        // The invariant the cap must not break: top-level program ids are exact
-        // and are never capped. A transaction that legitimately invokes 20
-        // distinct programs must have all 20 collected for the critical pass,
-        // even though 20 > the 16-key guess cap.
+        // The invariant the per-transaction guess cap must not break: top-level
+        // program ids are prioritized and are capped only by the (much larger)
+        // per-batch cap. A transaction that legitimately invokes 20 distinct
+        // programs has all 20 collected for the critical pass, even though 20 >
+        // the 16-key per-transaction guess cap (and 20 < the 64 per-batch cap).
         let many_top_level: Vec<Pubkey> = (0..20).map(|_| Pubkey::new_unique()).collect();
         let many_instructions: Vec<Instruction> = many_top_level
             .iter()
@@ -5129,11 +5162,125 @@ pub mod tests {
         assert_eq!(
             top_level2.len(),
             many_top_level.len(),
-            "top-level programs are exact and must not be capped",
+            "top-level programs are prioritized and are not subject to the per-tx guess cap",
         );
         for program_id in &many_top_level {
             assert!(top_level2.contains(program_id));
         }
+    }
+
+    #[test]
+    fn test_speculative_jit_candidates_capped_per_batch() {
+        // Exploit (E1): a malicious leader packs a single entry batch with one
+        // distinct program per transaction (or many read-only program-like keys
+        // per transaction). Without a per-batch cap, the single speculative-JIT
+        // job built from that batch would load hundreds of distinct programs and
+        // churn the whole global program cache. This test drives such a batch
+        // through the candidate collector and asserts the total number of
+        // distinct candidates the job carries is bounded, with top-level
+        // programs prioritized.
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(100 * LAMPORTS_PER_SOL);
+        let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let blockhash = bank.last_blockhash();
+
+        // Case 1: one batch, 100 distinct top-level programs (one per
+        // transaction). This exceeds the per-batch cap (64).
+        let num_txs = 100;
+        let top_level_programs: Vec<Pubkey> = (0..num_txs).map(|_| Pubkey::new_unique()).collect();
+        let transactions: Vec<ReplayTransaction> = top_level_programs
+            .iter()
+            .map(|program_id| {
+                let tx = Transaction::new_signed_with_payer(
+                    &[Instruction::new_with_bytes(*program_id, &[], vec![])],
+                    Some(&mint_keypair.pubkey()),
+                    &[&mint_keypair],
+                    blockhash,
+                );
+                ReplayTransaction::from(tx)
+            })
+            .collect();
+        let entries = vec![EntryType::Transactions(transactions)];
+        let (collected_top_level, collected_guesses) =
+            collect_speculative_jit_candidates(&entries, |_program_id: &Pubkey| false);
+        // The batch carries at most the per-batch cap in total.
+        assert_eq!(
+            collected_top_level.len() + collected_guesses.len(),
+            MAX_SPECULATIVE_JIT_CANDIDATES_PER_BATCH,
+            "a single batch must not carry more candidates than the per-batch cap",
+        );
+        // Top-level programs are prioritized: the earliest-seen ones survive.
+        assert_eq!(
+            collected_top_level.len(),
+            MAX_SPECULATIVE_JIT_CANDIDATES_PER_BATCH
+        );
+        for program_id in top_level_programs
+            .iter()
+            .take(MAX_SPECULATIVE_JIT_CANDIDATES_PER_BATCH)
+        {
+            assert!(collected_top_level.contains(program_id));
+        }
+        // The later top-level programs are dropped (compiled on demand).
+        for program_id in top_level_programs
+            .iter()
+            .skip(MAX_SPECULATIVE_JIT_CANDIDATES_PER_BATCH)
+        {
+            assert!(!collected_top_level.contains(program_id));
+        }
+
+        // Case 2: top-level programs are prioritized over best-effort guesses.
+        // A batch of 60 distinct top-level programs plus 20 guess candidates
+        // (from a single stuffed transaction) must keep all 60 top-level
+        // programs and fill only the remaining 4 slots with guesses.
+        let num_top_level = 60;
+        let top_level: Vec<Pubkey> = (0..num_top_level).map(|_| Pubkey::new_unique()).collect();
+        let stuffed: Vec<Pubkey> = (0..20).map(|_| Pubkey::new_unique()).collect();
+        let mut batch_transactions: Vec<ReplayTransaction> = top_level
+            .iter()
+            .map(|program_id| {
+                let tx = Transaction::new_signed_with_payer(
+                    &[Instruction::new_with_bytes(*program_id, &[], vec![])],
+                    Some(&mint_keypair.pubkey()),
+                    &[&mint_keypair],
+                    blockhash,
+                );
+                ReplayTransaction::from(tx)
+            })
+            .collect();
+        // A single stuffed transaction: it invokes a program that is already in
+        // the batch's top-level set (so it adds no new top-level program), but
+        // passes 20 read-only, non-signer guess candidates (only 16 survive the
+        // per-tx guess cap, and the per-batch budget leaves only 4 slots).
+        let stuffed_tx = Transaction::new_signed_with_payer(
+            &[Instruction::new_with_bytes(
+                top_level[0],
+                &[],
+                stuffed
+                    .iter()
+                    .map(|pubkey| AccountMeta::new_readonly(*pubkey, false))
+                    .collect(),
+            )],
+            Some(&mint_keypair.pubkey()),
+            &[&mint_keypair],
+            blockhash,
+        );
+        batch_transactions.push(ReplayTransaction::from(stuffed_tx));
+        let entries2 = vec![EntryType::Transactions(batch_transactions)];
+        let (collected_top_level2, collected_guesses2) =
+            collect_speculative_jit_candidates(&entries2, |_program_id: &Pubkey| false);
+        // All 60 top-level programs survive (60 < 64).
+        assert_eq!(collected_top_level2.len(), num_top_level);
+        for program_id in &top_level {
+            assert!(collected_top_level2.contains(program_id));
+        }
+        // Guesses are truncated to the remaining budget (64 - 60 = 4).
+        assert_eq!(
+            collected_guesses2.len(),
+            MAX_SPECULATIVE_JIT_CANDIDATES_PER_BATCH - num_top_level,
+        );
     }
 
     #[test]
