@@ -29,7 +29,9 @@ use {
     scopeguard::defer,
     smallvec::SmallVec,
     solana_accounts_db::{
-        account_locks::{TransactionAccountLockLimits, validate_account_locks},
+        account_locks::{
+            DEFAULT_TX_ACCOUNT_LOCKS, TransactionAccountLockLimits, validate_account_locks,
+        },
         accounts_db::AccountsDbConfig,
         accounts_update_notifier_interface::AccountsUpdateNotifier,
     },
@@ -191,6 +193,79 @@ impl SpeculativeJitJob {
             should_stop,
         );
     }
+}
+
+/// Upper bound on how many speculative *guess* candidates (read-only,
+/// non-signer account keys that might be invoked via CPI) a single transaction
+/// may contribute to a speculative-JIT batch.
+///
+/// Top-level program ids are exact (they are the programs the transaction will
+/// actually invoke) and are never capped; only this over-approximated set is
+/// bounded, so a malicious leader cannot stuff a single transaction with
+/// hundreds of program-like keys to churn the program cache (E1). `16` =
+/// `DEFAULT_TX_ACCOUNT_LOCKS / 4`, leaving the remaining lock budget for
+/// genuine writable/signer accounts and leaving headroom to revisit the value.
+const MAX_SPECULATIVE_JIT_GUESS_CANDIDATES_PER_TX: usize = DEFAULT_TX_ACCOUNT_LOCKS / 4;
+
+/// Collects the exact top-level program ids and the over-approximated
+/// CPI-guess candidates for a batch of entries.
+///
+/// The guess set is capped at [`MAX_SPECULATIVE_JIT_GUESS_CANDIDATES_PER_TX`]
+/// distinct keys per transaction. Top-level program ids are never capped:
+/// they are the programs the transaction will actually invoke, and skipping
+/// them would break the invariant that speculative precompilation never causes
+/// a required program to be missed.
+fn collect_speculative_jit_candidates(
+    entries: &[EntryType<ReplayTransaction>],
+    is_builtin: impl Fn(&Pubkey) -> bool,
+) -> (
+    IndexSet<Pubkey, AHashRandomState>,
+    IndexSet<Pubkey, AHashRandomState>,
+) {
+    let mut top_level_programs = IndexSet::with_hasher(AHashRandomState::default());
+    let mut guess_program_candidates = IndexSet::with_hasher(AHashRandomState::default());
+    for entry in entries {
+        if let EntryType::Transactions(transactions) = entry {
+            for tx in transactions {
+                // Top-level instruction program IDs are known directly from the
+                // message, so collect them for the first (critical) speculative
+                // pass. They are exact and are never capped.
+                top_level_programs.extend(
+                    tx.program_instructions_iter()
+                        .filter(|(program_id, _)| !is_builtin(program_id))
+                        .map(|(program_id, _)| *program_id),
+                );
+                // `tx.program_instructions_iter()` only gives top-level
+                // instruction program IDs. We want CPI program IDs as well, and
+                // the only reliable way to retrieve them is to retrieve all
+                // account keys. A program passed to a transaction for CPI is not
+                // modified by it, so it is a read-only, non-signer account. Skip
+                // signers and writable accounts, which are the vast majority of
+                // account keys, to avoid loading them in the best-effort pass. A
+                // program passed as writable or as a signer is just not compiled
+                // speculatively, and gets compiled on demand.
+                //
+                // Cap the best-effort guess set per transaction. `IndexSet`
+                // insert returns `false` when the key is already present, so
+                // only genuinely new keys count toward the per-transaction cap.
+                let mut guess_count = 0;
+                for (index, key) in tx.account_keys().iter().enumerate() {
+                    if is_builtin(key) || tx.is_signer(index) || tx.is_writable(index) {
+                        continue;
+                    }
+                    if guess_count < MAX_SPECULATIVE_JIT_GUESS_CANDIDATES_PER_TX
+                        && guess_program_candidates.insert(*key)
+                    {
+                        guess_count += 1;
+                    }
+                }
+            }
+        }
+    }
+    // The job compiles the top-level programs first, so drop them from the
+    // guess set to avoid redundant account loads in the best-effort pass.
+    guess_program_candidates.retain(|key| !top_level_programs.contains(key));
+    (top_level_programs, guess_program_candidates)
 }
 
 /// Number of threads compiling programs speculatively.
@@ -1780,49 +1855,11 @@ fn confirm_slot_entries(
         }
     };
     let mut replay_timer = Measure::start("replay_elapsed");
-    let mut top_level_programs = IndexSet::with_hasher(AHashRandomState::default());
-    let mut guess_program_candidates = IndexSet::with_hasher(AHashRandomState::default());
-    {
-        let builtins = bank.builtin_program_ids();
-        for entry in &entries {
-            if let EntryType::Transactions(transactions) = entry {
-                for tx in transactions {
-                    // Top-level instruction program IDs are known directly from the message,
-                    // so collect them for the first (critical) speculative pass.
-                    top_level_programs.extend(
-                        tx.program_instructions_iter()
-                            .filter(|(program_id, _)| !builtins.contains(program_id))
-                            .map(|(program_id, _)| *program_id),
-                    );
-                    // `tx.program_instructions_iter()` only gives top-level instruction
-                    // program IDs. We want CPI program IDs as well, and the only reliable way
-                    // to retrieve them is to retrieve all account keys. Everything that is not
-                    // a top-level program is a best-effort guess, collected for the second
-                    // (best-effort) speculative pass.
-                    //
-                    // A program passed to a transaction for CPI is not modified by it, so it
-                    // is a read-only, non-signer account. Skip signers and writable accounts,
-                    // which are the vast majority of account keys, to avoid loading them in
-                    // the best-effort pass. A program passed as writable or as a signer is
-                    // just not compiled speculatively, and gets compiled on demand.
-                    guess_program_candidates.extend(
-                        tx.account_keys()
-                            .iter()
-                            .enumerate()
-                            .filter(|(index, key)| {
-                                !builtins.contains(key)
-                                    && !tx.is_signer(*index)
-                                    && !tx.is_writable(*index)
-                            })
-                            .map(|(_, key)| *key),
-                    );
-                }
-            }
-        }
-    }
-    // The job compiles the top-level programs first, so drop them from the guess
-    // set to avoid redundant account loads in the best-effort pass.
-    guess_program_candidates.retain(|key| !top_level_programs.contains(key));
+    let builtins = bank.builtin_program_ids();
+    let (top_level_programs, guess_program_candidates) =
+        collect_speculative_jit_candidates(&entries, |program_id| {
+            builtins.contains(program_id)
+        });
     if !top_level_programs.is_empty() || !guess_program_candidates.is_empty() {
         let bank = Arc::downgrade(bank);
         if let Err(err) = speculative_jit_worker_pool().try_send(SpeculativeJitJob {
@@ -2724,7 +2761,7 @@ pub mod tests {
         },
         solana_epoch_schedule::EpochSchedule,
         solana_hash::Hash,
-        solana_instruction::Instruction,
+        solana_instruction::{AccountMeta, Instruction},
         solana_instruction_error::InstructionError,
         solana_keypair::Keypair,
         solana_leader_schedule::SlotLeader,
@@ -5015,6 +5052,88 @@ pub mod tests {
                 *genesis_hash,
             )),
         ]
+    }
+
+    #[test]
+    fn test_speculative_jit_guess_candidates_capped_per_transaction() {
+        // Exploit (E1): a malicious leader stuffs a single transaction with
+        // hundreds of distinct, program-like, read-only, non-signer account
+        // keys. The speculative-JIT best-effort pass collects *every* such key
+        // as a guess candidate, so a single transaction could force churn of
+        // the global program cache. This test drives that exact shape through
+        // the candidate collector and asserts the guess set is bounded while
+        // the exact top-level program is still collected.
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(100 * LAMPORTS_PER_SOL);
+        let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+
+        // 30 distinct, program-like, read-only, non-signer keys. This exceeds
+        // the per-transaction guess cap (16).
+        let num_stuffed = 30;
+        let stuffed_program_ids: Vec<Pubkey> =
+            (0..num_stuffed).map(|_| Pubkey::new_unique()).collect();
+        let top_level_program = Pubkey::new_unique();
+        let instruction = Instruction::new_with_bytes(
+            top_level_program,
+            &[],
+            stuffed_program_ids
+                .iter()
+                .map(|pubkey| AccountMeta::new_readonly(*pubkey, false))
+                .collect(),
+        );
+        let tx = Transaction::new_signed_with_payer(
+            &[instruction],
+            Some(&mint_keypair.pubkey()),
+            &[&mint_keypair],
+            bank.last_blockhash(),
+        );
+        let entries = vec![EntryType::Transactions(vec![ReplayTransaction::from(tx)])];
+
+        let (top_level_programs, guess_program_candidates) =
+            collect_speculative_jit_candidates(&entries, |_program_id: &Pubkey| false);
+
+        // The exact top-level program is always collected, never capped.
+        assert!(top_level_programs.contains(&top_level_program));
+        // The guess set is capped at the per-transaction limit.
+        assert_eq!(
+            guess_program_candidates.len(),
+            MAX_SPECULATIVE_JIT_GUESS_CANDIDATES_PER_TX,
+            "guess candidates must be bounded per transaction",
+        );
+        // And it is a subset of the stuffed keys.
+        for key in &guess_program_candidates {
+            assert!(stuffed_program_ids.contains(key));
+        }
+
+        // The invariant the cap must not break: top-level program ids are exact
+        // and are never capped. A transaction that legitimately invokes 20
+        // distinct programs must have all 20 collected for the critical pass,
+        // even though 20 > the 16-key guess cap.
+        let many_top_level: Vec<Pubkey> = (0..20).map(|_| Pubkey::new_unique()).collect();
+        let many_instructions: Vec<Instruction> = many_top_level
+            .iter()
+            .map(|program_id| Instruction::new_with_bytes(*program_id, &[], vec![]))
+            .collect();
+        let tx2 = Transaction::new_signed_with_payer(
+            &many_instructions,
+            Some(&mint_keypair.pubkey()),
+            &[&mint_keypair],
+            bank.last_blockhash(),
+        );
+        let entries2 = vec![EntryType::Transactions(vec![ReplayTransaction::from(tx2)])];
+        let (top_level2, _guess2) =
+            collect_speculative_jit_candidates(&entries2, |_program_id: &Pubkey| false);
+        assert_eq!(
+            top_level2.len(),
+            many_top_level.len(),
+            "top-level programs are exact and must not be capped",
+        );
+        for program_id in &many_top_level {
+            assert!(top_level2.contains(program_id));
+        }
     }
 
     #[test]
