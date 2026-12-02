@@ -75,9 +75,9 @@ fn extract_slot(
 #[derive(Debug, Clone)]
 pub struct ValidatedRewardCert {
     /// List of validators that were present in the reward certs.
-    validators: HashSet<Pubkey>,
+    pub(crate) validators: HashSet<Pubkey>,
     /// The slot the reward certs refer to
-    reward_slot: Slot,
+    pub(crate) reward_slot: Slot,
 }
 
 impl ValidatedRewardCert {

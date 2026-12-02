@@ -653,9 +653,7 @@ impl BlockComponentProcessor {
             block_producer_time_nanos,
             Some(bank_hash),
             reward_cert,
-            footer_input
-                .as_ref()
-                .map(|(validators, slot)| (validators, *slot)),
+            footer_input,
         )?;
 
         // Send finalization cert(s) to consensus pool
@@ -785,7 +783,7 @@ impl BlockComponentProcessor {
         block_producer_time_nanos: i64,
         bank_hash: Option<Hash>,
         reward_cert: Option<ValidatedRewardCert>,
-        final_cert_input: Option<(&HashSet<Pubkey>, Slot)>,
+        final_cert_input: Option<(HashSet<Pubkey>, Slot)>,
     ) -> Result<VoteAccountUpdateStats, BankFooterError> {
         bank.update_clock_from_footer(block_producer_time_nanos);
         let (vote_accounts_updated, update_us) = measure_us!(calc_vote_rewards_update_vote_states(

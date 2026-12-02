@@ -154,7 +154,7 @@ struct RewardState<'a> {
     /// The slot in which the reward was earned.
     reward_slot: Slot,
     /// Validators present in the reward cert.
-    reward_validators: &'a HashSet<Pubkey>,
+    reward_validators: HashSet<Pubkey>,
     /// The slot in which the reward is being paid into the vote account.
     bank_slot: Slot,
     /// The pubkey of the validator that will receive the leader rewards.
@@ -171,7 +171,7 @@ impl<'a> RewardState<'a> {
     fn try_new(
         bank: &'a Bank,
         reward_slot: Slot,
-        reward_validators: &'a HashSet<Pubkey>,
+        reward_validators: HashSet<Pubkey>,
         block_producer_time_nanos: i64,
     ) -> Result<Self, RewardStateError> {
         let bank_slot = bank.slot();
@@ -273,16 +273,16 @@ impl<'a> RewardState<'a> {
 
 /// Common state required to update root_slot on the vote account.
 #[derive(Debug)]
-struct FinalCertState<'a> {
-    signers: &'a HashSet<Pubkey>,
+struct FinalCertState {
+    signers: HashSet<Pubkey>,
     final_slot: Slot,
     final_slot_timestamp_ns: i64,
 }
 
-impl<'a> FinalCertState<'a> {
+impl FinalCertState {
     fn new(
         bank: &Bank,
-        signers: &'a HashSet<Pubkey>,
+        signers: HashSet<Pubkey>,
         final_slot: Slot,
         block_producer_time_nanos: i64,
     ) -> Self {
@@ -314,7 +314,7 @@ impl<'a> FinalCertState<'a> {
 fn allocate_updated_accounts(
     bank: &Bank,
     reward_cert: &Option<ValidatedRewardCert>,
-    final_cert_input: &Option<(&HashSet<Pubkey>, Slot)>,
+    final_cert_input: &Option<(HashSet<Pubkey>, Slot)>,
 ) -> Result<Option<HashMap<Pubkey, VoteState>>, AllocateAccountsError> {
     let max_validators = match (&reward_cert, &final_cert_input) {
         (None, None) => return Ok(None),
@@ -347,8 +347,8 @@ fn allocate_updated_accounts(
 }
 
 fn update_accounts(
-    reward_state: &Option<RewardState>,
-    final_cert_state: &Option<FinalCertState>,
+    reward_state: Option<RewardState>,
+    final_cert_state: Option<FinalCertState>,
     vote_accounts: &HashMap<Pubkey, (u64, VoteAccount)>,
     mut updated_accounts: HashMap<Pubkey, VoteState>,
     validators: impl Iterator<Item = Pubkey>,
@@ -406,20 +406,26 @@ fn update_accounts(
 pub(super) fn calc_vote_rewards_update_vote_states(
     bank: &Bank,
     reward_cert: Option<ValidatedRewardCert>,
-    final_cert_input: Option<(&HashSet<Pubkey>, Slot)>,
+    final_cert_input: Option<(HashSet<Pubkey>, Slot)>,
     block_producer_time_nanos: i64,
 ) -> Result<usize, CalcVoteRewardUpdateVoteStatesError> {
     let Some(updated_accounts) = allocate_updated_accounts(bank, &reward_cert, &final_cert_input)?
     else {
         return Ok(0);
     };
-    let reward_state = match &reward_cert {
-        Some(c) => Some(RewardState::try_new(
-            bank,
-            c.slot(),
-            c.validators(),
-            block_producer_time_nanos,
-        )?),
+    let reward_state = match reward_cert {
+        Some(c) => {
+            // let ValidatedRewardCert {
+            //     validators,
+            //     reward_slot,
+            // } = c;
+            Some(RewardState::try_new(
+                bank,
+                c.reward_slot,
+                c.validators,
+                block_producer_time_nanos,
+            )?)
+        }
         None => None,
     };
     let final_cert_state = final_cert_input.map(|(signers, final_slot)| {
@@ -427,29 +433,56 @@ pub(super) fn calc_vote_rewards_update_vote_states(
     });
     let vote_accounts = bank.vote_accounts();
 
-    let updated_accounts = match (&reward_state, &final_cert_state) {
+    let updated_accounts = match (reward_state, final_cert_state) {
         (None, None) => return Ok(0),
         (Some(state), None) => update_accounts(
-            &reward_state,
-            &final_cert_state,
+            reward_state,
+            final_cert_state,
             &vote_accounts,
             updated_accounts,
-            state.reward_validators.iter().cloned(),
+            state.reward_validators.into_iter(),
         )?,
         (None, Some(state)) => update_accounts(
-            &reward_state,
-            &final_cert_state,
+            reward_state,
+            final_cert_state,
             &vote_accounts,
             updated_accounts,
-            state.signers.iter().cloned(),
+            state.signers.into_iter(),
         )?,
-        (Some(r_state), Some(f_state)) => update_accounts(
-            &reward_state,
-            &final_cert_state,
-            &vote_accounts,
-            updated_accounts,
-            r_state.reward_validators.union(f_state.signers).cloned(),
-        )?,
+        (Some(r_state), Some(f_state)) => {
+            let RewardState {
+                reward_validators, ..
+            } = r_state;
+            let FinalCertState { signers, .. } = f_state;
+            // The problem with `HashSet::union` is that it requires borrowed
+            // hash sets, therefore we would need to call `copied()`, so the
+            // pubkeys that are owned, would be borrowed, and then copied
+            // again.
+            // This is a hand-written owned alternative to `HashSet::union`.
+            let (a, b) = if reward_validators.len() >= signers.len() {
+                (reward_validators, signers)
+            } else {
+                (signers, reward_validators)
+            };
+            let mut a = a.into_iter();
+            let mut tail = None;
+            let union = std::iter::from_fn(move || {
+                if let Some(value) = a.next() {
+                    b.remove(&value);
+                    return Some(value);
+                }
+
+                tail.get_or_insert_with(|| std::mem::take(&mut b).into_iter())
+                    .next()
+            });
+            update_accounts(
+                reward_state,
+                final_cert_state,
+                &vote_accounts,
+                updated_accounts,
+                union,
+            )?
+        }
     };
 
     bank.store_accounts((bank.slot(), updated_accounts.as_slice()), None);

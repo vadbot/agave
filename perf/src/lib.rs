@@ -1,4 +1,5 @@
 #![cfg(feature = "agave-unstable-api")]
+pub mod collections;
 pub mod data_budget;
 pub mod deduper;
 pub mod packet;
