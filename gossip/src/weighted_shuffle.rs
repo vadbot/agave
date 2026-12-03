@@ -127,23 +127,24 @@ impl WeightedShuffle {
         // Traverse the tree downwards from the root to the target leaf node.
         let mut index = 0; // root
         loop {
-            // SAFETY: function returns if index goes out of bounds.
-            let (offset, &node) = unsafe { self.tree.get_unchecked(index) }
-                .iter()
-                .enumerate()
-                .find(|&(_, node)| {
-                    if val < *node {
-                        true
-                    } else {
-                        val -= *node;
-                        false
-                    }
-                })
-                .unwrap();
+            // SAFETY: `index` is within the bounds of `self.tree` here: it
+            // starts at the root and is only updated below when the resulting
+            // child index is still within the bounds of the tree.
+            let node = unsafe { self.tree.get_unchecked(index) };
+            // Find the first child whose sub-tree weight exceeds `val`,
+            // subtracting the weights of the children that come before it.
+            let mut offset = 0;
+            for child in node.iter() {
+                if val < *child {
+                    break;
+                }
+                val -= child;
+                offset += 1;
+            }
             // Traverse to the subtree of self.tree[index].
             index = (index << BIT_SHIFT) + offset + 1;
             if self.tree.len() <= index {
-                return (index - self.num_nodes, node);
+                return (index - self.num_nodes, node[offset]);
             }
         }
     }
