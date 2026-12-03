@@ -239,9 +239,15 @@ impl ClusterNodes<RetransmitStage> {
                 weighted_shuffle.remove_index(*index);
             }
             let mut rng = turbine_rng(slot_leader, shred);
+            // The shuffle yields indices into `self.nodes`, so this node can be
+            // identified by its index rather than comparing its 32-byte pubkey on
+            // every consumed entry. If this node is not in `self.nodes` (e.g. an
+            // unstaked node dropped by dedup_tvu_addrs), no index matches and the
+            // caller is not found, as before.
+            let self_index = self.index.get(&self.pubkey).copied();
             let (index, peers) = get_retransmit_peers(
                 fanout,
-                |k| self.nodes[k].pubkey() == &self.pubkey,
+                move |k| Some(k) == self_index,
                 weighted_shuffle.shuffle(&mut rng),
             );
             let protocol = get_broadcast_protocol(shred);
